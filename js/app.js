@@ -447,16 +447,19 @@ const App = (function () {
             });
         }
 
-        // AI Destination Select change
-        elements.aiSelectDestination.addEventListener('change', (e) => {
-            if (e.target.value === 'custom') {
-                elements.aiCustomDestWrapper.classList.remove('hidden');
-                elements.aiCustomDestInput.required = true;
-            } else {
-                elements.aiCustomDestWrapper.classList.add('hidden');
-                elements.aiCustomDestInput.required = false;
-            }
-        });
+        // AI Destination Select change (nếu có)
+        if (elements.aiSelectDestination) {
+            elements.aiSelectDestination.addEventListener('change', (e) => {
+                if (!elements.aiCustomDestWrapper || !elements.aiCustomDestInput) return;
+                if (e.target.value === 'custom') {
+                    elements.aiCustomDestWrapper.classList.remove('hidden');
+                    elements.aiCustomDestInput.required = true;
+                } else {
+                    elements.aiCustomDestWrapper.classList.add('hidden');
+                    elements.aiCustomDestInput.required = false;
+                }
+            });
+        }
 
         // Form Submit: AI Generator
         elements.formAIGenerate.addEventListener('submit', handleAISubmit);
@@ -1896,9 +1899,9 @@ const App = (function () {
     function handleAISubmit(e) {
         e.preventDefault();
 
-        const startPointId = elements.aiSelectStartPoint ? elements.aiSelectStartPoint.value : 'vinh_station';
+        const startPointId = elements.aiSelectStartPoint ? elements.aiSelectStartPoint.value : 'auto';
         const customStartName = elements.aiCustomStartInput ? elements.aiCustomStartInput.value.trim() : '';
-        const destKey = elements.aiSelectDestination ? elements.aiSelectDestination.value : 'nghean';
+        const destKey = elements.aiSelectDestination ? elements.aiSelectDestination.value : 'auto';
         const daysCount = parseInt(document.getElementById('aiSelectDays').value) || 3;
         const maxBudget = parseInt(document.getElementById('aiInputBudget').value) || 3000000;
         const season = elements.aiSelectSeason ? elements.aiSelectSeason.value : 'summer';
@@ -1999,32 +2002,108 @@ const App = (function () {
                     setTimeout(() => {
                         setStageDone('stageItem4', 'Tối ưu lộ trình xong', `Đã tối ưu ma trận khoảng cách và sắp xếp khung giờ chuẩn xác.`);
 
-                        // Chạy thuật toán tối ưu hóa tổng hợp
-                        const newTrip = AIEngine.runCompleteAIOptimization({
-                            startPointId,
-                            customStartName,
-                            destinationKey: destKey,
-                            daysCount,
-                            maxBudget,
-                            styleWeights,
-                            season,
-                            startDate
-                        });
+                        // Gợi ý ít nhất 3 địa điểm du lịch phù hợp để khách hàng lựa chọn trước khi mở lịch trình từng ngày
+                        const recommendations = (typeof AIEngine.recommendTopDestinations === 'function')
+                            ? AIEngine.recommendTopDestinations({ maxBudget, daysCount, styleWeights, season, limit: 3 })
+                            : [];
 
                         setTimeout(() => {
-                            newTrip.userId = currentUser ? currentUser.id : 'user-admin';
-                            trips.unshift(newTrip);
-                            saveTripsToStorage();
-
                             if (elements.modalAILoading) {
                                 elements.modalAILoading.classList.add('modal-hidden');
                             }
+
+                            const modalRec = document.getElementById('modalAIRecommendations');
+                            const listRec = document.getElementById('aiRecommendationsList');
+                            const subRec = document.getElementById('aiRecommendationsSubtitle');
+
+                            if (modalRec && listRec && recommendations.length >= 3) {
+                                if (subRec) {
+                                    subRec.textContent = `Với ngân sách ${maxBudget.toLocaleString('vi-VN')} đ cho ${daysCount} ngày, hãy chọn 1 địa điểm bên dưới để xem lịch trình từng ngày:`;
+                                }
+                                listRec.innerHTML = '';
+
+                                recommendations.forEach((rec, idx) => {
+                                    const badgeText = idx === 0 ? 'Phù hợp nhất' : `Gợi ý #${idx + 1}`;
+                                    const badgeClass = idx === 0
+                                        ? 'bg-amber-400 text-slate-900'
+                                        : 'bg-sky-600 text-white';
+
+                                    const card = document.createElement('div');
+                                    card.className = 'group rounded-2xl border border-slate-200 overflow-hidden bg-white shadow-sm hover:shadow-lg hover:border-sky-400 transition-all cursor-pointer flex flex-col';
+                                    card.innerHTML = `
+                                        <div class="relative h-36 overflow-hidden">
+                                            <img src="${rec.coverImage}" alt="${rec.name}" class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500">
+                                            <div class="absolute inset-0 bg-gradient-to-t from-slate-900/80 via-slate-900/20 to-transparent"></div>
+                                            <span class="absolute top-2.5 left-2.5 px-2.5 py-0.5 rounded-full text-[10px] font-extrabold ${badgeClass} shadow-xs">${badgeText}</span>
+                                            <div class="absolute bottom-2.5 left-3 right-3 text-white">
+                                                <h4 class="font-extrabold text-sm leading-snug line-clamp-2">${rec.name}</h4>
+                                            </div>
+                                        </div>
+                                        <div class="p-3.5 flex-1 flex flex-col justify-between space-y-3 text-xs">
+                                            <div class="space-y-1.5">
+                                                <p class="text-slate-600 leading-relaxed">${rec.reason}</p>
+                                                <div class="flex items-center justify-between text-[11px] text-slate-500 pt-1">
+                                                    <span>📍 ${rec.placesCount} điểm tham quan</span>
+                                                    <span>🌡️ ${rec.weather ? rec.weather.temp : ''}</span>
+                                                </div>
+                                            </div>
+                                            <button type="button" class="w-full py-2 rounded-xl bg-sky-600 group-hover:bg-sky-700 text-white font-bold text-xs transition-colors">
+                                                Chọn điểm đến này →
+                                            </button>
+                                        </div>
+                                    `;
+
+                                    card.addEventListener('click', () => {
+                                        const newTrip = AIEngine.runCompleteAIOptimization({
+                                            startPointId: 'auto',
+                                            customStartName: '',
+                                            destinationKey: rec.destinationKey,
+                                            daysCount,
+                                            maxBudget,
+                                            styleWeights,
+                                            season,
+                                            startDate
+                                        });
+                                        newTrip.userId = currentUser ? currentUser.id : 'user-admin';
+                                        trips.unshift(newTrip);
+                                        saveTripsToStorage();
+
+                                        modalRec.classList.add('modal-hidden');
+                                        if (window.confetti) {
+                                            confetti({ particleCount: 90, spread: 75, origin: { y: 0.6 } });
+                                        }
+                                        showToast(`✨ Đã tạo lịch trình "${newTrip.destination}" ${daysCount} ngày cho bạn!`, 'success');
+                                        openTripDetail(newTrip.id);
+                                    });
+
+                                    listRec.appendChild(card);
+                                });
+
+                                modalRec.classList.remove('modal-hidden');
+                                if (window.lucide) lucide.createIcons();
+                                return;
+                            }
+
+                            // Fallback nếu không có danh sách gợi ý
+                            const newTrip = AIEngine.runCompleteAIOptimization({
+                                startPointId,
+                                customStartName,
+                                destinationKey: destKey,
+                                daysCount,
+                                maxBudget,
+                                styleWeights,
+                                season,
+                                startDate
+                            });
+                            newTrip.userId = currentUser ? currentUser.id : 'user-admin';
+                            trips.unshift(newTrip);
+                            saveTripsToStorage();
 
                             if (window.confetti) {
                                 confetti({ particleCount: 90, spread: 75, origin: { y: 0.6 } });
                             }
 
-                            showToast('✨ Lộ trình du lịch AI tối ưu đã sẵn sàng!', 'success');
+                            showToast(`✨ AI đã gợi ý "${newTrip.destination}" phù hợp với ngân sách ${maxBudget.toLocaleString('vi-VN')} đ & ${daysCount} ngày của bạn!`, 'success');
                             openTripDetail(newTrip.id);
                         }, 500);
 

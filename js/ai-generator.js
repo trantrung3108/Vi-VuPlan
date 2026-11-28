@@ -355,6 +355,87 @@ const AIEngine = (function () {
         return `${hours.toString().padStart(2, '0')}:${mins.toString().padStart(2, '0')}`;
     }
 
+    // Tự động xếp hạng và trả về top N (ít nhất 3) điểm đến phù hợp nhất theo Ngân sách, Số ngày, Mùa & Phong cách
+    function recommendTopDestinations({ maxBudget, daysCount, season, styleWeights, limit = 3 }) {
+        const keys = Object.keys(POPULAR_DESTINATIONS || {});
+        if (keys.length === 0) return [];
+
+        const dailyBudget = maxBudget / Math.max(1, daysCount);
+        const w = styleWeights || { natureRelax: 70, historyCulture: 30, foodie: 40, checkin: 50 };
+        const coastalKeys = ['danang', 'phuquoc', 'nghean'];
+        const mountainHeritageKeys = ['dalat', 'sapa', 'hagiang', 'hanoi'];
+
+        const scored = keys.map(key => {
+            const dest = POPULAR_DESTINATIONS[key];
+            if (!dest || !dest.places || dest.places.length === 0) return null;
+
+            let score = 0;
+            const places = dest.places;
+
+            // 1. Đánh giá mức độ phù hợp ngân sách
+            const avgPlaceCost = places.reduce((s, p) => s + (p.cost || 0), 0) / places.length;
+            const affordableCount = places.filter(p => !p.isResort5Star && (p.cost || 0) <= dailyBudget * 0.7).length;
+
+            if (dailyBudget < 1200000) {
+                score += affordableCount * 4;
+                if (key === 'nghean' || key === 'hanoi' || key === 'dalat') score += 25;
+                if (key === 'phuquoc') score -= 35;
+                if (avgPlaceCost > 250000) score -= 15;
+            } else if (dailyBudget < 2200000) {
+                score += affordableCount * 2.5;
+                if (key === 'dalat' || key === 'danang' || key === 'sapa' || key === 'hanoi') score += 22;
+                if (key === 'hagiang' && daysCount >= 4) score += 20;
+            } else {
+                if (key === 'phuquoc' || key === 'danang') score += 32;
+                if (key === 'hagiang' && daysCount >= 4) score += 25;
+                if (key === 'dalat' || key === 'sapa') score += 18;
+            }
+
+            // 2. Đánh giá độ phù hợp số ngày đi
+            if (daysCount <= 2) {
+                if (key === 'nghean' || key === 'hanoi' || key === 'dalat' || key === 'sapa') score += 15;
+                if (key === 'hagiang' || key === 'phuquoc') score -= 12;
+            } else if (daysCount >= 4) {
+                if (key === 'hagiang' || key === 'phuquoc' || key === 'danang') score += 18;
+            }
+
+            // 3. Đánh giá theo mùa du lịch
+            if (season === 'summer' && coastalKeys.includes(key)) score += 18;
+            if (season === 'winter' && mountainHeritageKeys.includes(key)) score += 20;
+            if (season === 'winter' && key === 'phuquoc') score -= 10;
+
+            // 4. Đánh giá tương đồng vector phong cách
+            const avgStyleMatch = places.reduce((sum, p) => {
+                const s = p.style || {};
+                const match = ((s.natureRelax || 0) * (w.natureRelax || 0)
+                    + (s.historyCulture || 0) * (w.historyCulture || 0)
+                    + (s.foodie || 0) * (w.foodie || 0)
+                    + (s.checkin || 0) * (w.checkin || 0)) / 100;
+                return sum + match;
+            }, 0) / places.length;
+            score += avgStyleMatch * 18;
+
+            return {
+                destinationKey: key,
+                name: dest.name,
+                coverImage: dest.coverImage,
+                weather: dest.weather || { temp: '22°C - 30°C', note: 'Thời tiết thuận lợi cho tham quan' },
+                placesCount: places.length,
+                score: Math.round(score),
+                reason: `Phù hợp ngân sách ${maxBudget.toLocaleString('vi-VN')} đ cho ${daysCount} ngày (~${Math.round(dailyBudget).toLocaleString('vi-VN')} đ/ngày).`
+            };
+        }).filter(Boolean);
+
+        scored.sort((a, b) => b.score - a.score);
+        return scored.slice(0, Math.max(3, limit));
+    }
+
+    function recommendDestinationByBudgetAndDays({ maxBudget, daysCount, season, styleWeights }) {
+        const top = recommendTopDestinations({ maxBudget, daysCount, season, styleWeights, limit: 1 });
+        if (top.length === 0) return { destinationKey: 'nghean', reason: 'Mặc định Nghệ An' };
+        return top[0];
+    }
+
     // ================= HÀM CHÍNH: KHỞI CHẠY BỘ TỐI ƯU TOÀN DIỆN =================
     function runCompleteAIOptimization({
         startPointId,
@@ -370,24 +451,51 @@ const AIEngine = (function () {
         maxBudget = parseInt(maxBudget) || 3000000;
         season = season || 'summer';
         startDate = startDate || new Date().toISOString().split('T')[0];
+        styleWeights = styleWeights || { natureRelax: 70, historyCulture: 30, foodie: 40, checkin: 50 };
 
-        // Lấy thông tin điểm xuất phát
-        let startPoint = STARTING_POINTS.find(s => s.id === startPointId);
-        if (!startPoint) {
-            startPoint = {
-                id: 'custom_start',
-                name: customStartName || 'Ga Vinh (Nghệ An)',
-                lat: 18.6795,
-                lng: 105.6706
-            };
+        // Tự động gợi ý điểm đến phù hợp nếu người dùng không chỉ định
+        let autoRecommendation = null;
+        if (!destinationKey || destinationKey === 'auto') {
+            autoRecommendation = recommendDestinationByBudgetAndDays({
+                maxBudget,
+                daysCount,
+                season,
+                styleWeights
+            });
+            destinationKey = autoRecommendation.destinationKey;
         }
 
-        // Lấy kho địa điểm của điểm đến
+        // Lấy kho địa điểm thực tế của điểm đến
         const dest = POPULAR_DESTINATIONS[destinationKey] || POPULAR_DESTINATIONS.nghean;
         const rawPlaces = [...dest.places];
 
+        // Lấy thông tin điểm xuất phát (ưu tiên điểm trung tâm thực tế của điểm đến nếu không chọn thủ công)
+        let startPoint = startPointId && startPointId !== 'auto'
+            ? STARTING_POINTS.find(s => s.id === startPointId)
+            : null;
+        if (!startPoint) {
+            if (dest.defaultStartPoint) {
+                startPoint = {
+                    id: 'auto_start_' + destinationKey,
+                    name: dest.defaultStartPoint.name,
+                    lat: dest.defaultStartPoint.lat,
+                    lng: dest.defaultStartPoint.lng
+                };
+            } else {
+                startPoint = {
+                    id: 'custom_start',
+                    name: customStartName || `Trung tâm ${dest.name}`,
+                    lat: dest.center[0],
+                    lng: dest.center[1]
+                };
+            }
+        }
+
         // Tổng hợp log quá trình chạy
         const fullLogs = [];
+        if (autoRecommendation) {
+            fullLogs.push(`🤖 AI tự động đề xuất điểm đến: ${dest.name}. ${autoRecommendation.reason}`);
+        }
 
         // GIAI ĐOẠN 1
         const { filteredPlaces, logs: logs1 } = filterRawData(rawPlaces, { maxBudget, season, daysCount });
@@ -428,7 +536,7 @@ const AIEngine = (function () {
                 lastDayEndCoord = [lastAct.lat, lastAct.lng];
             }
 
-            let dayTitle = `Ngày ${dayNum}: Khám phá cụm ${dayNum}`;
+            let dayTitle = `Khám phá cụm ${dayNum}`;
             if (dayIdx === 0 && destinationKey === 'nghean') {
                 dayTitle = 'Khu di tích Kim Liên & Biển Cửa Lò';
             } else if (dayIdx === 1 && destinationKey === 'nghean') {
@@ -523,6 +631,7 @@ const AIEngine = (function () {
 
     return {
         runCompleteAIOptimization,
+        recommendTopDestinations,
         recalculateDaySchedule,
         calculateHaversineKm,
         estimateTravelMinutes
